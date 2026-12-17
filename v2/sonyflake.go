@@ -8,6 +8,7 @@
 package sonyflake
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -175,10 +176,24 @@ func New(st Settings) (*Sonyflake, error) {
 // NextID generates a next unique ID as int64.
 // After the Sonyflake time overflows, NextID returns an error.
 func (sf *Sonyflake) NextID() (int64, error) {
+	return sf.NextIDContext(context.Background())
+}
+
+// NextIDContext generates a next unique ID as int64, respecting context cancellation
+// or deadlines if it needs to wait for the next time unit.
+// After the Sonyflake time overflows, NextIDContext returns an error.
+func (sf *Sonyflake) NextIDContext(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	maskSequence := 1<<sf.bitsSequence - 1
 
 	sf.mutex.Lock()
 	defer sf.mutex.Unlock()
+
+	prevElapsedTime := sf.elapsedTime
+	prevSequence := sf.sequence
 
 	current := sf.currentElapsedTime()
 	if sf.elapsedTime < current {
@@ -189,7 +204,11 @@ func (sf *Sonyflake) NextID() (int64, error) {
 		if sf.sequence == 0 {
 			sf.elapsedTime++
 			overtime := sf.elapsedTime - current
-			sf.sleep(overtime)
+			if err := sf.sleepContext(ctx, overtime); err != nil {
+				sf.elapsedTime = prevElapsedTime
+				sf.sequence = prevSequence
+				return 0, err
+			}
 		}
 	}
 
@@ -204,10 +223,22 @@ func (sf *Sonyflake) currentElapsedTime() int64 {
 	return sf.toInternalTime(sf.now()) - sf.startTime
 }
 
-func (sf *Sonyflake) sleep(overtime int64) {
+func (sf *Sonyflake) sleepContext(ctx context.Context, overtime int64) error {
 	sleepTime := time.Duration(overtime*sf.timeUnit) -
 		time.Duration(sf.now().UTC().UnixNano()%sf.timeUnit)
-	time.Sleep(sleepTime)
+	if sleepTime <= 0 {
+		return ctx.Err()
+	}
+
+	timer := time.NewTimer(sleepTime)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (sf *Sonyflake) toID() (int64, error) {
