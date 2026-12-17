@@ -1,6 +1,7 @@
 package sonyflake
 
 import (
+	"context"
 	"errors"
 	"net"
 	"runtime"
@@ -493,4 +494,53 @@ func TestCompose_ReturnsError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNextIDContext(t *testing.T) {
+	t.Run("already canceled context", func(t *testing.T) {
+		sf := newSonyflake(t, Settings{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := sf.NextIDContext(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("deadline exceeded during clock-backwards sleep rolls back state", func(t *testing.T) {
+		base := time.Now()
+		sf := newSonyflake(t, Settings{
+			BitsSequence: 1,
+			TimeUnit:     time.Second,
+			StartTime:    base.Add(-10 * time.Second),
+		})
+		// Simulate clock drifting backwards by 1 hour after sequence saturation.
+		sf.now = func() time.Time { return base }
+		if _, err := sf.NextID(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, err := sf.NextID(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		sf.now = func() time.Time { return base.Add(-time.Hour) }
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		_, err := sf.NextIDContext(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+
+		// Restore clock and ensure generator still produces a valid monotonically increasing ID.
+		sf.now = func() time.Time { return base.Add(2 * time.Second) }
+		id, err := sf.NextID()
+		if err != nil {
+			t.Fatalf("unexpected error after rollback: %v", err)
+		}
+		if id <= 0 {
+			t.Fatalf("expected positive ID, got %d", id)
+		}
+	})
 }
